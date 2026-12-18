@@ -66,12 +66,15 @@ class TelefonansageDirekt extends IPSModule
         return json_encode([
             'elements' => [
                 ['type' => 'SelectInstance', 'name' => 'VoIPInstanceID', 'caption' => 'VoIP-Instanz'],
-                ['type' => 'SelectInstance', 'name' => 'TTSInstanceID', 'caption' => 'AWS-Polly-TTS-Instanz'],
+                ['type' => 'SelectInstance', 'name' => 'TTSInstanceID', 'caption' => 'TTS-Instanz (AWS Polly oder Piper)', 'validModules' => [
+                    '{6EFA02E1-360F-4120-B3DE-31EFCDAF0BAF}',
+                    '{CA958566-5E30-4D91-8CD7-4474F77A6B25}'
+                ]],
                 ['type' => 'NumberSpinner', 'name' => 'AnswerTimeout', 'caption' => 'Wartezeit auf Annahme (Sekunden)', 'minimum' => 5, 'maximum' => 300],
                 ['type' => 'NumberSpinner', 'name' => 'MaxRetries', 'caption' => 'Wiederholungen bei Fehler', 'minimum' => 0, 'maximum' => 5],
                 ['type' => 'NumberSpinner', 'name' => 'RetryDelay', 'caption' => 'Pause vor Wiederholung (Sekunden)', 'minimum' => 1, 'maximum' => 600],
                 ['type' => 'Label', 'caption' => 'Telefonansage Direkt – Version 1.1'],
-                ['type' => 'Label', 'caption' => "Zusammenfassung: Das Modul führt ausgehende Telefonansagen über die konfigurierte VoIP-Instanz aus. AWS Polly erzeugt die Sprachausgabe. Nach Gesprächsannahme wartet das Modul etwa zwei Sekunden vor der Wiedergabe. Anrufaufträge werden in einer FIFO-Warteschlange gespeichert, die Neustarts übersteht. Wartezeit auf Annahme, Anzahl der Wiederholungen und Pause vor Wiederholungen sind konfigurierbar."],
+                ['type' => 'Label', 'caption' => "Zusammenfassung: Das Modul führt ausgehende Telefonansagen über die konfigurierte VoIP-Instanz aus. Die ausgewählte Polly- oder Piper-Instanz erzeugt die Sprachausgabe als WAV. Nach Gesprächsannahme wartet das Modul etwa zwei Sekunden vor der Wiedergabe. Anrufaufträge werden in einer FIFO-Warteschlange gespeichert, die Neustarts übersteht. Wartezeit auf Annahme, Anzahl der Wiederholungen und Pause vor Wiederholungen sind konfigurierbar."],
                 ['type' => 'Label', 'caption' => "TAD_StartCall(Instanz-ID, Telefonnummer, Ansagetext): Fügt einen Anrufauftrag zur Warteschlange hinzu. Beispiel: TAD_StartCall(12345, '+491701234567', 'Achtung, eine Störung liegt vor.');"],
                 ['type' => 'Label', 'caption' => "TAD_ClearQueue(Instanz-ID): Leert die Warteschlange. Ein bereits laufender Anruf wird nicht beendet."],
                 ['type' => 'Label', 'caption' => "TAD_Hangup(Instanz-ID): Beendet den aktiven Anruf."]
@@ -151,8 +154,10 @@ class TelefonansageDirekt extends IPSModule
             $this->FailCurrentJob('TTS-Instanz-ID ist ungültig.', false);
             return;
         }
-        if (!function_exists('TTSAWSPOLLY_GenerateFile')) {
-            $this->FailCurrentJob('TTSAWSPOLLY_GenerateFile() ist nicht verfügbar. AWS-Polly-TTS-Modul prüfen.', false);
+        try {
+            $this->GetTTSGenerator($ttsID);
+        } catch (Throwable $e) {
+            $this->FailCurrentJob('TTS-Konfiguration: ' . $e->getMessage(), false);
             return;
         }
 
@@ -219,7 +224,8 @@ class TelefonansageDirekt extends IPSModule
 
             try {
                 $message = $this->ReadAttributeString('CurrentMessage');
-                $waveFile = TTSAWSPOLLY_GenerateFile($ttsID, $message);
+                $generator = $this->GetTTSGenerator($ttsID);
+                $waveFile = $generator($ttsID, $message);
                 if (!is_string($waveFile) || $waveFile === '' || !is_file($waveFile)) {
                     $this->FailCurrentJob('TTS hat keine vorhandene WAV-Datei geliefert.', true);
                     return;
@@ -259,6 +265,27 @@ class TelefonansageDirekt extends IPSModule
         if ($this->ReadAttributeInteger('ConnectionID') === 0) {
             $this->SetTimerInterval('QueueWorker', 0);
         }
+    }
+
+    private function GetTTSGenerator(int $instanceID): string
+    {
+        if ($instanceID <= 0 || !IPS_InstanceExists($instanceID)) {
+            throw new InvalidArgumentException('TTS-Instanz ist ungültig.');
+        }
+        $instance = IPS_GetInstance($instanceID);
+        $moduleID = strtoupper($instance['ModuleInfo']['ModuleID'] ?? '');
+        $generators = [
+            '{6EFA02E1-360F-4120-B3DE-31EFCDAF0BAF}' => 'TTSAWSPOLLY_GenerateFile',
+            '{CA958566-5E30-4D91-8CD7-4474F77A6B25}' => 'PIPERTTS_GenerateFile'
+        ];
+        if (!isset($generators[$moduleID])) {
+            throw new InvalidArgumentException('Die gewählte TTS-Instanz ist weder AWS Polly noch Piper.');
+        }
+        $generator = $generators[$moduleID];
+        if (!function_exists($generator)) {
+            throw new RuntimeException($generator . '() ist nicht verfügbar. TTS-Modul prüfen.');
+        }
+        return $generator;
     }
 
     private function FailCurrentJob(string $error, bool $retryable, bool $disconnect = true): void
